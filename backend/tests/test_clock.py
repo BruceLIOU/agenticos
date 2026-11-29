@@ -11,6 +11,9 @@ from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from app.agents.capabilities.clock import Clock, ClockConfig
 from app.agents.capabilities.clock import _capability as clock_module
@@ -18,7 +21,7 @@ from app.agents.capabilities.clock import _capability as clock_module
 
 def _instruction(clock: Clock) -> str:
     """The line as the model would receive it."""
-    return clock.get_instructions()(MagicMock())
+    return clock.get_instructions()(MagicMock()).content
 
 
 class TestInstructions:
@@ -92,16 +95,91 @@ class TestPerRequest:
 
         with pytest.MonkeyPatch.context() as patched:
             patched.setattr(clock, "now", lambda: first)
-            early = line(MagicMock())
+            early = line(MagicMock()).content
             patched.setattr(clock, "now", lambda: second)
-            late = line(MagicMock())
+            late = line(MagicMock()).content
 
-        assert "09:00:00" in early
-        assert "10:30:00" in late
+        assert "09:00" in early
+        assert "10:30" in late
+
+    def test_the_time_is_told_to_the_minute(self):
+        """Seconds would make every request a new value, and so a new line in the history."""
+        clock = Clock()
+        instant = datetime(2026, 7, 27, 9, 0, 41, tzinfo=UTC)
+
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(clock, "now", lambda: instant)
+            line = _instruction(clock)
+
+        assert line == "The current date and time is 2026-07-27 09:00 +0000 (UTC)."
 
     def test_the_module_reads_a_real_clock(self):
         """Guards the substitution the test above relies on being a substitution."""
         assert clock_module.datetime is datetime
+
+
+class TestPromptCache:
+    """The instructions must stay byte-identical while the time moves on.
+
+    A provider caches the instructions and the conversation after them as one
+    prefix. Rewriting the time inside the instructions changed that prefix on
+    every request, so no request could read the previous one's conversation
+    back from the cache, and each paid for all of it again.
+    """
+
+    def test_the_line_is_an_appending_block_with_an_id(self):
+        part = Clock().get_instructions()(MagicMock())
+
+        assert part.on_change == "append"
+        assert Clock().id == "clock"
+
+    @pytest.mark.anyio
+    async def test_a_new_time_is_appended_and_the_instructions_do_not_change(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        times = iter(
+            [
+                datetime(2026, 7, 27, 9, 0, 5, tzinfo=UTC),
+                datetime(2026, 7, 27, 9, 0, 50, tzinfo=UTC),
+                datetime(2026, 7, 27, 9, 1, 10, tzinfo=UTC),
+            ]
+        )
+        clock = Clock()
+        monkeypatch.setattr(clock, "now", lambda: next(times))
+        instructions: list[str | None] = []
+        appended: list[list[str]] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            appended.append(
+                [
+                    str(part.content)
+                    for message in messages
+                    for part in message.parts
+                    if isinstance(part, UserPromptPart)
+                    and "current date and time" in str(part.content)
+                ]
+            )
+            if len(instructions) < 3:
+                return ModelResponse(parts=[ToolCallPart("ping", {})])
+            return ModelResponse(parts=[TextPart("done")])
+
+        agent = Agent(FunctionModel(model), instructions="Be brief.", capabilities=[clock])
+
+        @agent.tool_plain
+        def ping() -> str:
+            return "pong"
+
+        await agent.run("What time is it?")
+
+        assert len(instructions) == 3
+        assert instructions[0] == instructions[1] == instructions[2]
+        assert "2026-07-27 09:00 +0000" in (instructions[0] or "")
+        # Same minute: nothing new to say, so nothing is added.
+        assert appended[1] == []
+        # A new minute arrives once, at the end of the history, not in the prefix.
+        assert len(appended[2]) == 1
+        assert "2026-07-27 09:01 +0000" in appended[2][0]
 
 
 class TestConfig:

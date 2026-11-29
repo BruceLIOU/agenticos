@@ -25,6 +25,20 @@ once when the agent was assembled, so a conversation open for an hour would
 keep telling the model the minute it started with - the same class of bug,
 quieter.
 
+## Why a new time is appended, not rewritten
+
+The callable returns an `InstructionPart` with `on_change="append"`, and the
+capability has the id `clock` that addresses it. The instructions keep the
+time the run started with; when the minute changes, the new line is appended
+to the history instead.
+
+Rewriting it in place cost every agent its prompt cache. A provider caches the
+instructions and the conversation after them as one prefix, so a time that
+changed between requests changed the prefix, and every request paid for the
+whole conversation again - on Anthropic at the cache-write rate, above the
+plain input rate. In one deployment, 4 of 322 follow-up requests of one agent
+read the previous request back from the cache.
+
 ## Configuration
 
 | Field | Default | What it is |
@@ -43,10 +57,13 @@ nothing on its own.
 
 ## Format
 
-`2026-07-27 10:59:03 +0200 (CEST)` - ISO-8601 date, then time, offset and zone
-name. Not prose: a model asked to compute "14 days from now" does noticeably
-better arithmetic on `2026-07-27` than on `27 July 2026`, and an offset without
-a zone name is an invitation to guess.
+`2026-07-27 10:59 +0200 (CEST)` - ISO-8601 date, then time to the minute,
+offset and zone name. Not prose: a model asked to compute "14 days from now"
+does noticeably better arithmetic on `2026-07-27` than on `27 July 2026`, and an
+offset without a zone name is an invitation to guess.
+
+No seconds: each new value is one more line in the history, and seconds would
+make every request a new value.
 
 ## What this deliberately does not do
 

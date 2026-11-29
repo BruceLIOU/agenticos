@@ -19,6 +19,10 @@ Two things are versioned separately from this file and worth knowing about:
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep an agent's prompt cache when it has Date and time. The time no longer rewrites the instructions on every request, which made each request pay for its whole conversation again: the instructions keep the time the run started with, and a later minute is added to the conversation. The time is now told to the minute, without seconds.
+
 ## [1.96.0] - 2026-11-28
 
 ### Added
